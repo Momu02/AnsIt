@@ -145,6 +145,14 @@ AnsIt 把反检测放在设计的中心：从触发、识屏到答案显示，�
 
 更多说明见[使用指南](https://ansit.tgwgroup.ltd/guide/)与[数据说明](https://ansit.tgwgroup.ltd/privacy/)。
 
+## 个人构建
+
+个人版分支保留截图压缩与本地 OCR，并针对自用体积优化：
+
+- `personal` 构建类型开启 R8 代码压缩、资源压缩，仅保留 `arm64-v8a` 原生库，并使用 debug 签名，可直接覆盖安装现有 debug 版本。
+- `debug` 构建也仅保留 `arm64-v8a`，但默认不开启 R8，便于排查问题。
+- 构建命令：`gradle :app:assemblePersonal`，产物位于 `app/build/outputs/apk/personal/app-personal.apk`。
+
 ## 作者与反馈
 
 由 **[AntiOblivionis](https://github.com/AntiOblivionis)** 开发。
