@@ -68,6 +68,20 @@ final class LlmCall {
         check();
         return answerImage(config, base64Png, search.enabled ? new DeepSeekSearch(this, search.key) : null, history, prompt);
     }
+    /** Local OCR text replaces the screenshot; the search tool loop is unchanged. */
+    String answerText(ApiConfig config, SearchConfig search, String recognizedText, java.util.List<JSONObject> history,
+                      AnswerPromptConfig prompt) throws Exception {
+        check();
+        return answerRequest(config, search.enabled ? new DeepSeekSearch(this, search.key) : null, history, prompt,
+            question -> textMessage(recognizedText, question));
+    }
+    /** Compressed screenshot with its actual MIME type. */
+    String answerImage(ApiConfig config, SearchConfig search, String mimeType, String base64,
+                       java.util.List<JSONObject> history, AnswerPromptConfig prompt) throws Exception {
+        check();
+        return answerRequest(config, search.enabled ? new DeepSeekSearch(this, search.key) : null, history, prompt,
+            question -> imageMessage(mimeType, base64, question));
+    }
     static String encodePng(Bitmap bitmap) throws Failure {
         ByteArrayOutputStream png = new ByteArrayOutputStream();
         if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, png)) throw new Failure("图像编码失败");
@@ -84,6 +98,11 @@ final class LlmCall {
     }
     private String answerImage(ApiConfig config, String base64Png, DeepSeekSearch search, java.util.List<JSONObject> history,
                                AnswerPromptConfig prompt) throws Exception {
+        return answerRequest(config, search, history, prompt, question -> imageMessage(base64Png, question));
+    }
+    private interface MessageFactory { JSONObject create(String question) throws Exception; }
+    private String answerRequest(ApiConfig config, DeepSeekSearch search, java.util.List<JSONObject> history,
+                                 AnswerPromptConfig prompt, MessageFactory messageFactory) throws Exception {
         check(); deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
         boolean continued = history != null && !history.isEmpty();
         JSONArray messages = new JSONArray()
@@ -94,7 +113,7 @@ final class LlmCall {
             ? (continued ? NEXT_QUESTION : FRESH_QUESTION)
             : (continued ? NEXT_QUESTION_SEARCH : FRESH_QUESTION_SEARCH);
         if (!prompt.text().isEmpty()) question += "\n\n用户保存的答题偏好\n" + prompt.text();
-        messages.put(imageMessage(base64Png, question));
+        messages.put(messageFactory.create(question));
         int searches = 0;
         boolean searchFailed = false;
         for (int round = 0; round < MAX_ROUNDS; round++) {
@@ -141,36 +160,52 @@ final class LlmCall {
     }
 
     void verifyModel(ApiConfig config, VisionProbe probe, boolean requireTools) throws Exception {
-        JSONArray messages = new JSONArray().put(imageMessage(probe.image,
+        JSONObject probeMessage = imageMessage(probe.image,
             requireTools ? "这是图片与工具协议检测。第一步读取图片中唯一的六位数字校验码，必须调用 ansit_confirm_vision 提交 code，不要猜测。收到工具确认后，只返回工具结果中确认的 code 六位数字，不要解释。"
-                : "接口检测：识别图片中唯一的六位数字校验码，只返回六位数字，不要解释，不要猜测。"));
+                : "接口检测：识别图片中唯一的六位数字校验码，只返回六位数字，不要解释，不要猜测。");
+        verify(config, probe.code, requireTools, false, probeMessage, "ansit_confirm_vision", "提交图片中的校验码以完成接口检测",
+            "模型未正确识别测试图片，尚不能确认图像输入可用");
+    }
+    void verifyTextModel(ApiConfig config, String code, boolean requireTools) throws Exception {
+        String prompt = requireTools
+            ? "这是文本与工具协议检测。第一步必须调用 ansit_confirm_text 提交下面给出的六位数字 code，不要猜测。收到工具确认后，只返回工具结果中确认的 code 六位数字，不要解释。\n校验码：" + code
+            : "接口检测：请只返回下面给出的六位数字校验码，不要解释，不要猜测。\n校验码：" + code;
+        JSONObject probeMessage = new JSONObject().put("role", "user").put("content", prompt);
+        verify(config, code, requireTools, true, probeMessage, "ansit_confirm_text", "提交文本检测中的校验码以完成接口检测",
+            "模型未正确返回测试文本，尚不能确认纯文本输入可用");
+    }
+    private void verify(ApiConfig config, String code, boolean requireTools, boolean textOnly, JSONObject probeMessage,
+                        String toolName, String toolDescription, String mismatch) throws Exception {
+        JSONArray messages = new JSONArray().put(probeMessage);
         JSONObject request = base(config, messages);
         // Test the same auto tool mode used at runtime; forced tools fail with thinking-mode DeepSeek models.
-        if (requireTools) request.put("tools", new JSONArray().put(function("ansit_confirm_vision", "提交图片中的校验码以完成接口检测", "code")))
+        if (requireTools) request.put("tools", new JSONArray().put(function(toolName, toolDescription, "code")))
             .put("tool_choice", "auto");
         JSONObject reply = message(post(config, request, false, 35_000));
         String actual;
         if (requireTools) {
             JSONArray calls = reply.optJSONArray("tool_calls");
-            if (calls == null || calls.length() != 1) throw new Failure("模型未通过工具调用检测，请选择同时支持图片和工具的模型");
+            if (calls == null || calls.length() != 1) throw new Failure(textOnly
+                ? "模型未通过工具调用检测，请选择支持文本和工具调用的模型"
+                : "模型未通过工具调用检测，请选择同时支持图片和工具的模型");
             JSONObject tool = calls.getJSONObject(0);
             if (!"function".equals(tool.optString("type")) || tool.optString("id", "").isBlank())
                 throw new Failure("模型未返回标准工具调用格式");
             JSONObject function = tool.getJSONObject("function");
-            if (!"ansit_confirm_vision".equals(function.optString("name"))) throw new Failure("模型返回了错误的检测工具");
+            if (!toolName.equals(function.optString("name"))) throw new Failure("模型返回了错误的检测工具");
             actual = new JSONObject(function.getString("arguments")).optString("code", "").trim();
         } else actual = text(reply);
         check();
-        if (!probe.code.equals(actual)) throw new Failure("模型未正确识别测试图片，尚不能确认图像输入可用");
+        if (!code.equals(actual)) throw new Failure(mismatch);
         if (requireTools) {
             JSONArray calls = reply.getJSONArray("tool_calls");
             messages.put(assistant(reply, calls)).put(new JSONObject().put("role", "tool")
                 .put("tool_call_id", calls.getJSONObject(0).getString("id"))
-                .put("content", new JSONObject().put("verified", true).put("code", probe.code).toString()));
+                .put("content", new JSONObject().put("verified", true).put("code", code).toString()));
             JSONObject continued = message(post(config, base(config, messages)
                 .put("tools", request.getJSONArray("tools")).put("tool_choice", "none"), false, 35_000));
             JSONArray extraCalls = continued.optJSONArray("tool_calls");
-            if ((extraCalls != null && extraCalls.length() > 0) || !probe.code.equals(text(continued)))
+            if ((extraCalls != null && extraCalls.length() > 0) || !code.equals(text(continued)))
                 throw new Failure("模型未通过工具结果续答检测，原配置保留");
         }
     }
@@ -188,10 +223,19 @@ final class LlmCall {
         return new JSONObject().put("model", config.model).put("stream", false).put("messages", messages);
     }
     static JSONObject imageMessage(String png, String prompt) throws Exception {
+        return imageMessage("image/png", png, prompt);
+    }
+    static JSONObject imageMessage(String mimeType, String base64, String prompt) throws Exception {
+        if (!"image/png".equals(mimeType) && !"image/jpeg".equals(mimeType))
+            throw new IllegalArgumentException("Unsupported image type");
         return new JSONObject().put("role", "user").put("content", new JSONArray()
             .put(new JSONObject().put("type", "text").put("text", prompt))
             .put(new JSONObject().put("type", "image_url").put("image_url",
-                new JSONObject().put("url", "data:image/png;base64," + png).put("detail", "high"))));
+                new JSONObject().put("url", "data:" + mimeType + ";base64," + base64).put("detail", "high"))));
+    }
+    static JSONObject textMessage(String recognized, String prompt) throws Exception {
+        return new JSONObject().put("role", "user").put("content",
+            prompt + "\n\n以下是本地 OCR 从当前截图识别的文字（可能有错漏）：\n" + recognized);
     }
     static JSONObject assistantMessage(String text) throws Exception {
         return new JSONObject().put("role", "assistant").put("content", text);
@@ -220,7 +264,7 @@ final class LlmCall {
             answer = value.toString();
         } else answer = message.optString("refusal", "");
         answer = answer.trim();
-        if (answer.isEmpty()) throw new Failure("模型未返回文字答案，请检查是否支持图像输入");
+        if (answer.isEmpty()) throw new Failure("模型未返回文字答案，请检查模型能力与输入内容");
         return answer;
     }
     JSONObject post(String endpoint, String key, JSONObject request, boolean search, int readTimeout) throws Exception {
@@ -248,12 +292,15 @@ final class LlmCall {
             try (var out = current.getOutputStream()) { check(); out.write(body); }
             check(); int status = current.getResponseCode();
             if (status < 200 || status >= 300) {
-                if (!search && contextLimit(status, errorBody(current))) throw new ContextFull();
+                String errorText = errorBody(current);
+                if (!search && contextLimit(status, errorText)) throw new ContextFull();
+                String detail = failureDetail(errorText, key, headers);
                 throw new Failure(target + switch (status) {
                     case 401, 403 -> "认证或访问失败，请检查对应的 API Key 和权限（HTTP " + status + "）";
                     case 402 -> "余额不足（HTTP 402）";
                     case 429 -> "限流或额度不足（HTTP 429）";
-                    default -> "请求失败（HTTP " + status + "），请检查地址、模型及其图片/工具能力";
+                    default -> "请求失败（HTTP " + status + "）" + (detail.isEmpty()
+                        ? "，请检查地址、模型及其图片/工具能力" : "：" + detail);
                 });
             }
             byte[] response;
@@ -281,6 +328,31 @@ final class LlmCall {
                 out.write(block, 0, Math.min(count, 32_768 - out.size()));
             return new String(out.toByteArray(), StandardCharsets.UTF_8);
         } catch (java.io.IOException unavailable) { return ""; }
+    }
+    /** Server-provided failure text for display, with credentials removed and length/controls bounded. */
+    private static String failureDetail(String body, String key, java.util.Map<String, String> headers) {
+        if (body == null || body.isBlank()) return "";
+        String message = body.trim();
+        try {
+            JSONObject json = new JSONObject(message);
+            Object error = json.opt("error");
+            if (error instanceof JSONObject object && object.has("message")) message = object.optString("message", "");
+            else if (error instanceof String text) message = text;
+            else if (json.has("message")) message = json.optString("message", "");
+        } catch (org.json.JSONException plainText) { }
+        if (!key.isEmpty()) message = message.replace(key, "***");
+        for (java.util.Map.Entry<String, String> header : headers.entrySet()) {
+            String name = header.getKey().toLowerCase(java.util.Locale.ROOT), value = header.getValue().trim();
+            if (value.isEmpty() || !(name.equals("authorization") || name.equals("proxy-authorization")
+                || name.equals("x-api-key") || name.equals("api-key")
+                || name.endsWith("-api-key") || name.contains("token") || name.contains("secret"))) continue;
+            message = message.replace(value, "***");
+            int space = value.indexOf(' ');
+            if (space > 0 && space < value.length() - 1) message = message.replace(value.substring(space + 1).trim(), "***");
+        }
+        message = message.replaceAll("\\p{Cntrl}+", " ").replaceAll("\\s+", " ").trim();
+        if (message.matches("\\*+")) return "";
+        return message.length() > 300 ? message.substring(0, 300).trim() + "…" : message;
     }
     private static boolean contextLimit(int status, String body) {
         if (status == 413) return true;

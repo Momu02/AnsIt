@@ -17,31 +17,52 @@ final class ConfigurationChecks {
     }
 
     String saveModel(LlmCall call, ApiConfig config, boolean tools, File target) throws Exception {
+        return saveModel(call, config, tools, false, target);
+    }
+    String saveModel(LlmCall call, ApiConfig config, boolean tools, boolean textOnly, File target) throws Exception {
         call.limitSeconds(120);
-        String result = model(call, config, tools);
+        String result = model(call, config, tools, textOnly);
         call.check();
         publisher.write(target, config.json());
         return result;
     }
     String saveSearch(LlmCall call, SearchConfig search, ApiConfig savedModel, File target) throws Exception {
+        return saveSearch(call, search, savedModel, false, target);
+    }
+    String saveSearch(LlmCall call, SearchConfig search, ApiConfig savedModel, boolean textOnly, File target) throws Exception {
         call.limitSeconds(120);
-        String result = search(call, search, savedModel);
+        String result = search(call, search, savedModel, textOnly);
         call.check();
         publisher.write(target, search.json());
         return result;
     }
 
     String model(LlmCall call, ApiConfig config, boolean tools) throws Exception {
+        return model(call, config, tools, false);
+    }
+    String model(LlmCall call, ApiConfig config, boolean tools, boolean textOnly) throws Exception {
+        if (textOnly) {
+            call.verifyTextModel(config, probes.create().code, tools);
+            return tools ? "文本输入与工具调用检测通过（已开启本地 OCR）" : "文本输入检测通过（已开启本地 OCR）";
+        }
         call.verifyModel(config, probes.create(), tools);
         return tools ? "图片输入与工具调用检测通过" : "图片输入检测通过";
     }
     String search(LlmCall call, SearchConfig search, ApiConfig savedModel) throws Exception {
+        return search(call, search, savedModel, false);
+    }
+    String search(LlmCall call, SearchConfig search, ApiConfig savedModel, boolean textOnly) throws Exception {
         if (!search.enabled) return "搜索已关闭（未发起网络检测）";
         int count = new DeepSeekSearch(call, search.key, searchEndpoint).search("DeepSeek 官方 API 文档", 1).getJSONArray("results").length();
         String result = count > 0 ? "搜索接口检测通过" : "搜索接口响应正常（测试查询暂无匹配结果）";
         if (search.enabled && savedModel != null) {
-            call.verifyModel(savedModel, probes.create(), true);
-            result += "，主模型图片与工具调用检测通过";
+            if (textOnly) {
+                call.verifyTextModel(savedModel, probes.create().code, true);
+                result += "，主模型文本与工具调用检测通过（已开启本地 OCR）";
+            } else {
+                call.verifyModel(savedModel, probes.create(), true);
+                result += "，主模型图片与工具调用检测通过";
+            }
         } else if (search.enabled) result += "；请再检测保存模型配置以确认工具能力";
         return result;
     }

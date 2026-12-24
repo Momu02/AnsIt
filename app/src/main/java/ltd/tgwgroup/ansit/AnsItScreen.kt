@@ -98,7 +98,7 @@ internal fun AnsItScreen(model: MainViewModel) {
         AnsItContent(state, snackbar, model::edit, model::save, model::toggle, model::check,
             model::showGuide, model::dismissGuide, model::restartSystemUi, model::showAdjustment,
             model::editSearch, model::saveSearch, model::cancelValidation, model::editTrigger, model::saveTrigger,
-            model::editTriggerSwap, model::editAnswerPrompt, model::saveAnswerPrompt)
+            model::editTriggerSwap, model::editAnswerPrompt, model::saveAnswerPrompt, model::editVision, model::saveVision)
     }
 }
 
@@ -123,6 +123,8 @@ internal fun AnsItContent(
     onTriggerSwap: (Boolean) -> Unit = {},
     onPromptEdit: (String) -> Unit = {},
     onPromptSave: () -> Unit = {},
+    onVisionEdit: (VisionForm) -> Unit = {},
+    onVisionSave: () -> Unit = {},
 ) {
     var confirmRestart by remember { mutableStateOf(false) }
     var showAbout by rememberSaveable { mutableStateOf(false) }
@@ -170,6 +172,7 @@ internal fun AnsItContent(
 
                 TriggerSettingsCard(state, onTriggerEdit, onTriggerSave, onTriggerSwap)
                 ConfigurationCard(state, onEdit, onSave, onCancelValidation)
+                VisionSettingsCard(state, onVisionEdit, onVisionSave)
                 SearchConfigurationCard(state, onSearchEdit, onSearchSave, onCancelValidation)
                 AnswerPromptCard(state, onPromptEdit, onPromptSave)
 
@@ -380,7 +383,8 @@ private fun ConfigurationCard(state: MainState, onEdit: (ApiForm) -> Unit, onSav
         Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("模型配置", style = MaterialTheme.typography.titleLarge)
-                Text("使用支持图片输入的 OpenAI 兼容接口。连续答题时，双击可保留上一轮上下文。",
+                Text(if (state.visionSaved.ocrEnabled) "使用 OpenAI 兼容接口。已开启本地 OCR，可使用纯文本模型；连续答题时，双击可保留上一轮上下文。"
+                    else "使用支持图片输入的 OpenAI 兼容接口，保存并开启本地 OCR 后可使用纯文本模型。连续答题时，双击可保留上一轮上下文。",
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             OutlinedTextField(form.address, { onEdit(form.copy(address = it)) }, modifier = Modifier.fillMaxWidth(),
@@ -405,7 +409,8 @@ private fun ConfigurationCard(state: MainState, onEdit: (ApiForm) -> Unit, onSav
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { focus.clearFocus(); keyboard?.hide() }))
             if (state.dirty) Text("有未保存的更改", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-            Text("检测会发送一张本地测试图片；启用搜索时也会核对工具调用。", style = MaterialTheme.typography.bodySmall,
+            Text(if (state.visionSaved.ocrEnabled) "检测只发送本地测试文字（已开启本地 OCR）；启用搜索时也会核对工具调用。"
+                else "检测会发送一张本地测试图片；启用搜索时也会核对工具调用。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             FilledTonalButton(onClick = onSave, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("model_save_check")) {
                 if (state.saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -421,6 +426,65 @@ private fun ConfigurationCard(state: MainState, onEdit: (ApiForm) -> Unit, onSav
 }
 
 @Composable
+private fun VisionSettingsCard(state: MainState, onEdit: (VisionForm) -> Unit, onSave: () -> Unit) {
+    val form = state.vision
+    val enabled = !state.visionLoading && !state.visionSaving
+    val edge = form.maxEdge.toIntOrNull()
+    val quality = form.quality.toIntOrNull()
+    val valid = edge != null && edge in ImageConfig.MIN_MAX_EDGE..ImageConfig.MAX_MAX_EDGE &&
+        quality != null && quality in ImageConfig.MIN_QUALITY..ImageConfig.MAX_QUALITY
+    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text("截图与识别", style = MaterialTheme.typography.titleLarge)
+            Text("答题只需要识别文字。压缩截图可明显减少流量与 Token；本地 OCR 开启并保存后改用纯文本模型，只发送识别出的文字。",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("压缩截图", style = MaterialTheme.typography.bodyLarge)
+                    Text("最长边超过上限时等比缩小，再以 JPEG 压缩", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = form.enabled, onCheckedChange = { onEdit(form.copy(enabled = it)) },
+                    enabled = enabled, modifier = Modifier.testTag("image_compress_enabled"))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(form.maxEdge, { onEdit(form.copy(maxEdge = it)) },
+                    modifier = Modifier.weight(1f).testTag("image_max_edge"), enabled = enabled && form.enabled,
+                    label = { Text("最长边（像素）") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next))
+                OutlinedTextField(form.quality, { onEdit(form.copy(quality = it)) },
+                    modifier = Modifier.weight(1f).testTag("image_quality"), enabled = enabled && form.enabled,
+                    label = { Text("JPEG 质量") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done))
+            }
+            Text("最长边 320–4096，质量 20–95；数值越低越省流量，文字识别率也越可能下降。关闭压缩时发送原始 PNG。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            HorizontalDivider()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("本地 OCR（实验）", style = MaterialTheme.typography.bodyLarge)
+                    Text("先在设备上识别文字，只把文字发送给 AI，可使用非识图模型；识别失败或文字过少时自动回退为压缩截图，此时需要模型支持图片输入。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = form.ocrEnabled, onCheckedChange = { onEdit(form.copy(ocrEnabled = it)) },
+                    enabled = enabled, modifier = Modifier.testTag("ocr_enabled"))
+            }
+            if (state.visionDirty) Text("有未保存的更改", style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary)
+            FilledTonalButton(onClick = onSave, enabled = enabled && valid,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("save_vision")) {
+                if (state.visionSaving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                else Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (state.visionSaving) "正在保存…" else "保存截图与识别设置")
+            }
+            state.visionNote?.let { Text(it, style = MaterialTheme.typography.bodySmall,
+                color = if (state.visionError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary) }
+        }
+    }
+}
+
+@Composable
 private fun SearchConfigurationCard(state: MainState, onEdit: (SearchForm) -> Unit, onSave: () -> Unit, onCancel: () -> Unit) {
     val form = state.search
     val enabled = !state.saving && !state.searchSaving
@@ -428,7 +492,8 @@ private fun SearchConfigurationCard(state: MainState, onEdit: (SearchForm) -> Un
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("DeepSeek 网页搜索", style = MaterialTheme.typography.titleLarge)
-            Text("让主模型在需要时搜索公开网页。启用后，主模型须同时支持图片输入与工具调用。",
+            Text(if (state.visionSaved.ocrEnabled) "让主模型在需要时搜索公开网页。已开启本地 OCR，主模型须同时支持文本输入与工具调用。"
+                else "让主模型在需要时搜索公开网页。启用后，主模型须同时支持图片输入与工具调用。",
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("允许 AI 按需搜索", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))

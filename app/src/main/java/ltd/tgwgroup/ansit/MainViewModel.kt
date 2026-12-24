@@ -24,6 +24,12 @@ internal enum class Operation { NONE, CHECK, UPDATE, START, STOP, RESTART, ADJUS
 internal enum class RootAccess { UNCHECKED, GRANTED, UNAVAILABLE }
 internal data class ApiForm(val address: String = "", val key: String = "", val model: String = "", val headers: String = "")
 internal data class SearchForm(val enabled: Boolean = false, val key: String = "")
+internal data class VisionForm(
+    val enabled: Boolean = ImageConfig.DEFAULT_ENABLED,
+    val maxEdge: String = ImageConfig.DEFAULT_MAX_EDGE.toString(),
+    val quality: String = ImageConfig.DEFAULT_QUALITY.toString(),
+    val ocrEnabled: Boolean = false,
+)
 internal data class MainState(
     val form: ApiForm = ApiForm(),
     val dirty: Boolean = false,
@@ -61,10 +67,17 @@ internal data class MainState(
     val triggerSavedSwap: Boolean = false,
     val triggerNote: String? = null,
     val triggerError: Boolean = false,
+    val vision: VisionForm = VisionForm(),
+    val visionSaved: VisionForm = VisionForm(),
+    val visionLoading: Boolean = true,
+    val visionSaving: Boolean = false,
+    val visionNote: String? = null,
+    val visionError: Boolean = false,
 ) {
     val busy get() = operation != Operation.NONE
     val service get() = snapshot?.state ?: RootServiceStarter.State.UNKNOWN
     val promptDirty get() = promptReadFailed || promptText != savedPromptText
+    val visionDirty get() = vision != visionSaved
 }
 internal data class UiNotice(val text: String, val saved: Boolean = false)
 
@@ -79,6 +92,8 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
     private val searchFile = File(application.filesDir, SearchConfig.FILE_NAME)
     private val triggerFile = File(application.filesDir, TriggerConfig.FILE_NAME)
     private val promptFile = File(application.filesDir, AnswerPromptConfig.FILE_NAME)
+    private val imageFile = File(application.filesDir, ImageConfig.FILE_NAME)
+    private val ocrFile = File(application.filesDir, OcrConfig.FILE_NAME)
     private val checks = ConfigurationChecks()
     private var validationCall: LlmCall? = null
     private var lastControlFinished = -1L
@@ -128,6 +143,22 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
                     triggerSwap = trigger?.swapTaps ?: false, triggerSavedSwap = trigger?.swapTaps ?: false,
                     triggerLoading = false, triggerDirty = trigger == null, triggerError = trigger == null,
                     triggerNote = if (trigger == null) "触发设置读取失败，请重新保存" else null)
+            }
+            val image = withContext(Dispatchers.IO) { try { ImageConfig.read(imageFile) } catch (_: Exception) { null } }
+            val ocr = withContext(Dispatchers.IO) { try { OcrConfig.read(ocrFile) } catch (_: Exception) { null } }
+            val vision = VisionForm(
+                enabled = image?.enabled ?: ImageConfig.DEFAULT_ENABLED,
+                maxEdge = (image?.maxEdge ?: ImageConfig.DEFAULT_MAX_EDGE).toString(),
+                quality = (image?.quality ?: ImageConfig.DEFAULT_QUALITY).toString(),
+                ocrEnabled = ocr?.enabled == true)
+            mutable.update {
+                it.copy(vision = vision, visionSaved = vision, visionLoading = false,
+                    visionError = image == null || ocr == null,
+                    visionNote = when {
+                        image == null -> "截图压缩设置读取失败，请重新保存"
+                        ocr == null -> "OCR 设置读取失败，请重新保存"
+                        else -> null
+                    })
             }
         }
     }
@@ -188,6 +219,37 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
             finally { mutable.update { it.copy(triggerSaving = false) } }
         }
     }
+    fun editVision(form: VisionForm) {
+        mutable.update { it.copy(vision = form, visionNote = null, visionError = false) }
+    }
+    fun saveVision() {
+        val current = state.value
+        if (current.visionLoading || current.visionSaving) return
+        val maxEdge = current.vision.maxEdge.toIntOrNull()
+        val quality = current.vision.quality.toIntOrNull()
+        if (maxEdge == null || maxEdge !in ImageConfig.MIN_MAX_EDGE..ImageConfig.MAX_MAX_EDGE ||
+            quality == null || quality !in ImageConfig.MIN_QUALITY..ImageConfig.MAX_QUALITY) {
+            mutable.update { it.copy(visionNote = "最长边须为 320–4096，质量须为 20–95", visionError = true) }
+            return
+        }
+        mutable.update { it.copy(visionSaving = true, visionNote = null, visionError = false) }
+        viewModelScope.launch {
+            try {
+                val image = ImageConfig(current.vision.enabled, maxEdge, quality)
+                val ocr = OcrConfig(current.vision.ocrEnabled)
+                withContext(Dispatchers.IO) {
+                    PrivateSettings.write(imageFile, image.json())
+                    PrivateSettings.write(ocrFile, ocr.json())
+                }
+                val saved = current.vision.copy(maxEdge = maxEdge.toString(), quality = quality.toString())
+                mutable.update { it.copy(vision = saved, visionSaved = saved, visionNote = "已保存，下一题生效") }
+                notices.send(UiNotice("截图与识别设置已保存", saved = true))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                mutable.update { it.copy(visionNote = "未能确认设置保存，请重试", visionError = true) }
+            } finally { mutable.update { it.copy(visionSaving = false) } }
+        }
+    }
     fun cancelValidation() { validationCall?.cancel() }
 
     fun saveSearch() {
@@ -201,7 +263,8 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
                 val result = withContext(Dispatchers.IO) {
                     val config = SearchConfig(form.enabled, form.key)
                     val model = if (config.enabled && configFile.isFile) ApiConfig.read(configFile) else null
-                    checks.saveSearch(call, config, model, searchFile)
+                    val textOnly = try { OcrConfig.read(ocrFile).enabled } catch (_: Exception) { false }
+                    checks.saveSearch(call, config, model, textOnly, searchFile)
                 }
                 savedSearch = form
                 val message = result + "，已保存"
@@ -286,7 +349,8 @@ internal class MainViewModel(application: Application) : AndroidViewModel(applic
                 val result = withContext(Dispatchers.IO) {
                     val config = ApiConfig(form.address, form.key, form.model, ApiConfig.parseHeaders(form.headers))
                     val search = SearchConfig.read(searchFile)
-                    checks.saveModel(call, config, search.enabled, configFile)
+                    val textOnly = try { OcrConfig.read(ocrFile).enabled } catch (_: Exception) { false }
+                    checks.saveModel(call, config, search.enabled, textOnly, configFile)
                 }
                 savedForm = form
                 val message = result + "，已保存"

@@ -19,6 +19,28 @@ public class AnswerConversationTest {
         assertEquals("user", messages.get(2).getString("role"));
         assertFalse(messages.toString().contains("tool_calls"));
     }
+    @Test public void ocrTurnsKeepTextAndCompressedTurnsKeepTheirMimeType() throws Exception {
+        AnswerConversation conversation = new AnswerConversation();
+        conversation.appendText("识别文字", "答案一");
+        conversation.appendImage("image/jpeg", "jpeg-frame", "答案二");
+        List<JSONObject> messages = conversation.snapshot();
+        assertEquals(4, messages.size());
+        assertTrue(messages.get(0).getString("content").contains("识别文字"));
+        assertFalse(messages.get(0).toString().contains("image_url"));
+        assertEquals("data:image/jpeg;base64,jpeg-frame", messages.get(2).getJSONArray("content")
+            .getJSONObject(1).getJSONObject("image_url").getString("url"));
+    }
+    @Test public void textOnlySnapshotSkipsEarlierScreenshotTurns() throws Exception {
+        AnswerConversation conversation = new AnswerConversation();
+        conversation.append("image-one", "图片答案");
+        conversation.appendText("识别文字", "文本答案");
+        conversation.appendImage("image/jpeg", "jpeg-frame", "图片答案二");
+        List<JSONObject> text = conversation.snapshotTextOnly();
+        assertEquals(2, text.size());
+        assertTrue(text.get(0).getString("content").contains("识别文字"));
+        assertFalse(text.toString().contains("image_url"));
+        assertEquals(6, conversation.snapshot().size());
+    }
     @Test public void providerFullFreezesUntilReset() {
         AnswerConversation conversation = new AnswerConversation();
         assertFalse(conversation.full());

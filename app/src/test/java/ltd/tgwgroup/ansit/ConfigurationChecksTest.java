@@ -23,11 +23,12 @@ public class ConfigurationChecksTest {
         File file = temporary.newFile(); Files.write(file.toPath(), "old-settings".getBytes(StandardCharsets.UTF_8)); return file;
     }
     private String contents(File file) throws Exception { return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8); }
-    private String probeTool() throws Exception {
+    private String probeTool() throws Exception { return probeTool("ansit_confirm_vision"); }
+    private String probeTool(String name) throws Exception {
         return LlmSearchTest.envelope(new JSONObject().put("role", "assistant").put("content", JSONObject.NULL)
             .put("reasoning_content", "probe-metadata")
             .put("tool_calls", new JSONArray().put(new JSONObject().put("id", "probe").put("type", "function")
-                .put("function", new JSONObject().put("name", "ansit_confirm_vision")
+                .put("function", new JSONObject().put("name", name)
                     .put("arguments", new JSONObject().put("code", "728391").toString())))));
     }
     @Test public void correctImageChallengeIsPublishedOnlyAfterRealRequest() throws Exception {
@@ -132,6 +133,72 @@ public class ConfigurationChecksTest {
         Files.write(staging.toPath(), "in-progress-new-settings".getBytes(StandardCharsets.UTF_8));
         assertEquals("old-key", ApiConfig.read(file).key);
         assertTrue(staging.isFile()); assertEquals("in-progress-new-settings", contents(staging));
+    }
+    @Test public void ocrTextModelCheckSendsOnlyTextAndPublishesWithoutImages() throws Exception {
+        try (MockWebServer model = new MockWebServer()) {
+            model.enqueue(new MockResponse().setBody(LlmSearchTest.reply("728391"))); model.start();
+            File file = oldConfig();
+            String result = checks("https://unused.invalid").saveModel(new LlmCall(),
+                new ApiConfig(model.url("/v1").toString(), "new-key", "text-only"), false, true, file);
+            assertTrue(result.contains("文本输入检测通过"));
+            assertEquals("text-only", new JSONObject(contents(file)).getString("model"));
+            JSONObject request = new JSONObject(model.takeRequest().getBody().readUtf8());
+            JSONArray messages = request.getJSONArray("messages");
+            assertEquals(1, messages.length());
+            assertTrue(messages.getJSONObject(0).get("content") instanceof String);
+            assertTrue(messages.getJSONObject(0).getString("content").contains("728391"));
+            assertFalse(request.toString().contains("image_url"));
+        }
+    }
+    @Test public void ocrTextModelCheckWithSearchRequiresTextAndToolCalling() throws Exception {
+        try (MockWebServer model = new MockWebServer()) {
+            model.enqueue(new MockResponse().setBody(probeTool("ansit_confirm_text")));
+            model.enqueue(new MockResponse().setBody(LlmSearchTest.reply("728391"))); model.start();
+            File file = oldConfig();
+            String result = checks("https://unused.invalid").saveModel(new LlmCall(),
+                new ApiConfig(model.url("/v1").toString(), "candidate-key", "text-only"), true, true, file);
+            assertTrue(result.contains("文本输入与工具调用检测通过"));
+            JSONObject request = new JSONObject(model.takeRequest().getBody().readUtf8());
+            JSONArray messages = request.getJSONArray("messages");
+            assertEquals(1, messages.length());
+            assertTrue(messages.getJSONObject(0).get("content") instanceof String);
+            assertFalse(request.toString().contains("image_url"));
+            assertEquals("auto", request.getString("tool_choice"));
+            assertEquals("ansit_confirm_text",
+                request.getJSONArray("tools").getJSONObject(0).getJSONObject("function").getString("name"));
+            JSONObject continued = new JSONObject(model.takeRequest().getBody().readUtf8());
+            assertEquals("none", continued.getString("tool_choice"));
+            assertEquals("probe-metadata", continued.getJSONArray("messages").getJSONObject(1).getString("reasoning_content"));
+            assertEquals("text-only", new JSONObject(contents(file)).getString("model"));
+        }
+    }
+    @Test public void textModelFailingToolCheckDoesNotPublish() throws Exception {
+        try (MockWebServer model = new MockWebServer()) {
+            model.enqueue(new MockResponse().setBody(LlmSearchTest.reply("728391"))); model.start();
+            File file = oldConfig();
+            assertThrows(LlmCall.Failure.class, () -> checks("https://unused.invalid").saveModel(new LlmCall(),
+                new ApiConfig(model.url("/v1").toString(), "new-key", "text-only"), true, true, file));
+            assertEquals("old-settings", contents(file));
+        }
+    }
+    @Test public void ocrTextSearchPairingChecksModelWithTextProbe() throws Exception {
+        try (MockWebServer model = new MockWebServer(); MockWebServer search = new MockWebServer()) {
+            search.enqueue(LlmSearchTest.results());
+            model.enqueue(new MockResponse().setBody(probeTool("ansit_confirm_text")));
+            model.enqueue(new MockResponse().setBody(LlmSearchTest.reply("728391")));
+            model.start(); search.start();
+            File file = oldConfig();
+            String result = checks(search.url("/v1/tools/search").toString()).saveSearch(new LlmCall(),
+                new SearchConfig(true, "new-search-key"),
+                new ApiConfig(model.url("/v1").toString(), "model-key", "text-only"), true, file);
+            assertTrue(result.contains("主模型文本与工具调用检测通过"));
+            search.takeRequest();
+            JSONObject probe = new JSONObject(model.takeRequest().getBody().readUtf8());
+            assertFalse(probe.toString().contains("image_url"));
+            assertEquals("ansit_confirm_text",
+                probe.getJSONArray("tools").getJSONObject(0).getJSONObject("function").getString("name"));
+            assertTrue(new JSONObject(contents(file)).getBoolean("enabled"));
+        }
     }
     @Test public void rejectedToolContinuationDoesNotPublishAnApparentlyCapableModel() throws Exception {
         try (MockWebServer model = new MockWebServer()) {

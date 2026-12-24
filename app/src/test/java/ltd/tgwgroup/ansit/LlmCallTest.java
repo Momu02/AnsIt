@@ -5,6 +5,7 @@ import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.RecordedRequest;
 import okhttp3.mockwebserver.SocketPolicy;
 import java.util.concurrent.*;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 import static org.junit.Assert.*;
@@ -56,6 +57,30 @@ public class LlmCallTest {
             }
         }
     }
+    @Test public void ocrTextIsSentAsPlainUserContentWithoutAnImage() throws Exception {
+        try(MockWebServer server=new MockWebServer()) {
+            server.enqueue(new MockResponse().setBody("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"));
+            server.start();
+            ApiConfig config=new ApiConfig(server.url("/v1").toString(),KEY,"vision");
+            assertEquals("ok",new LlmCall().answerText(config,SearchConfig.disabled(),"识别出的题目文字",
+                java.util.Collections.emptyList(),AnswerPromptConfig.DEFAULT));
+            JSONObject request=new JSONObject(server.takeRequest().getBody().readUtf8());
+            JSONArray messages=request.getJSONArray("messages");
+            assertEquals(2,messages.length());
+            String content=messages.getJSONObject(1).getString("content");
+            assertTrue(content.contains("识别出的题目文字"));
+            assertFalse(request.toString().contains("image_url"));
+            assertFalse(request.has("tools"));
+        }
+    }
+    @Test public void jpegScreenshotKeepsItsMimeTypeAndHighDetail() throws Exception {
+        JSONObject message=LlmCall.imageMessage("image/jpeg","compressed","题目");
+        JSONObject image=message.getJSONArray("content").getJSONObject(1).getJSONObject("image_url");
+        assertEquals("data:image/jpeg;base64,compressed",image.getString("url"));
+        assertEquals("high",image.getString("detail"));
+        assertEquals("data:image/png;base64,legacy",LlmCall.imageMessage("legacy","题目")
+            .getJSONArray("content").getJSONObject(1).getJSONObject("image_url").getString("url"));
+    }
     @Test public void errorsAreSanitizedAndRedirectIsNotFollowed() throws Exception {
         try(MockWebServer server=new MockWebServer()) {
             server.enqueue(new MockResponse().setResponseCode(401).setBody(KEY));
@@ -66,6 +91,21 @@ public class LlmCallTest {
             assertFalse(failure.getMessage().contains(KEY));assertTrue(failure.getMessage().contains("401"));
             assertThrows(LlmCall.Failure.class,()->new LlmCall().answerImage(config,"frame"));
             assertEquals(2,server.getRequestCount());
+        }
+    }
+    @Test public void serverErrorReasonIsShownButCredentialsAreRedacted() throws Exception {
+        try(MockWebServer server=new MockWebServer()) {
+            server.enqueue(new MockResponse().setResponseCode(400).setBody(
+                "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"This OpenCode Go model is hosted outside Europe and the United States.\\n" + KEY + " " + "header-secret-value" + "\"}}"));
+            server.start();
+            ApiConfig config=new ApiConfig(server.url("/v1").toString(),KEY,"deepseek-v4-pro",
+                ApiConfig.parseHeaders("X-Api-Key: header-secret-value"));
+            LlmCall.Failure failure=assertThrows(LlmCall.Failure.class,()->new LlmCall().answerText(config,
+                SearchConfig.disabled(),"题目",java.util.Collections.emptyList(),AnswerPromptConfig.DEFAULT));
+            assertTrue(failure.getMessage().contains("HTTP 400"));
+            assertTrue(failure.getMessage().contains("hosted outside Europe and the United States. *** ***"));
+            assertFalse(failure.getMessage().contains(KEY));
+            assertFalse(failure.getMessage().contains("header-secret-value"));
         }
     }
     @Test public void cancelledCallCannotReturnAnAnswer() throws Exception {

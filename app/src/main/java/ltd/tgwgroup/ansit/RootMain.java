@@ -37,6 +37,9 @@ public final class RootMain {
     private static boolean active;
     private static String shownText;
     private static final java.io.File CONFIG_DIR = new java.io.File("/data/user/0/" + BuildConfig.APPLICATION_ID + "/files");
+    private static final int MIN_OCR_CHARS = 4;
+    private static final OcrEngine OCR = new MlKitOcr();
+    private static android.content.Context systemContext;
     private static LlmCall pendingCall;
     private static java.util.concurrent.Future<?> pendingTask;
     private static Class<?> displayControl;
@@ -123,7 +126,9 @@ public final class RootMain {
         }
         serviceApk = BuildIdentity.digest(System.getenv("CLASSPATH"));
         // Android 15 text layout consults currentApplication even in app_process.
-        call(Class.forName("android.app.ActivityThread"), "systemMain", new Class<?>[0]);
+        Object activityThread = call(Class.forName("android.app.ActivityThread"), "systemMain", new Class<?>[0]);
+        try { systemContext = (android.content.Context)call(activityThread, "getSystemContext", new Class<?>[0]); }
+        catch (Exception unavailable) { unavailable.printStackTrace(System.out); }
         call(android.graphics.Typeface.class, "loadPreinstalledSystemFontMap", new Class<?>[0]);
         systemUiUid = resolveSystemUiUid();
         monitor.scheduleWithFixedDelay(() -> {
@@ -145,6 +150,19 @@ public final class RootMain {
         }, 250, 250, TimeUnit.MILLISECONDS);
         Runtime.getRuntime().addShutdownHook(new Thread(RootMain::cancel));
         serve();
+        // ML Kit keeps non-daemon worker threads; exit once the control socket is closed.
+        System.exit(0);
+    }
+
+    /** This APK's Context inside app_process, with a non-null application Context for ML Kit. */
+    static android.content.Context packageContext() throws Exception {
+        android.content.Context system = systemContext;
+        if (system == null) throw new IllegalStateException("System context unavailable");
+        final android.content.Context packageContext = system.createPackageContext(BuildConfig.APPLICATION_ID,
+            android.content.Context.CONTEXT_INCLUDE_CODE | android.content.Context.CONTEXT_IGNORE_SECURITY);
+        return new android.content.ContextWrapper(packageContext) {
+            @Override public android.content.Context getApplicationContext() { return this; }
+        };
     }
 
     private static int resolveSystemUiUid() throws Exception {
@@ -462,9 +480,26 @@ public final class RootMain {
                 AnswerPromptConfig prompt;
                 try { prompt = AnswerPromptConfig.read(new java.io.File(CONFIG_DIR, AnswerPromptConfig.FILE_NAME)); }
                 catch (Exception invalidPrompt) { prompt = AnswerPromptConfig.DEFAULT; }
+                ImageConfig image;
+                try { image = ImageConfig.read(new java.io.File(CONFIG_DIR, ImageConfig.FILE_NAME)); }
+                catch (Exception invalidImage) { image = ImageConfig.defaults(); }
+                OcrConfig ocr;
+                try { ocr = OcrConfig.read(new java.io.File(CONFIG_DIR, OcrConfig.FILE_NAME)); }
+                catch (Exception invalidOcr) { ocr = OcrConfig.disabled(); }
                 synchronized (RootMain.class) { if (!active || generation.get() != request) return; }
                 bitmap = capture();
-                String base64 = LlmCall.encodePng(bitmap);
+                String recognized = null;
+                if (ocr.enabled) {
+                    try {
+                        String text = OCR.recognize(bitmap);
+                        if (text != null && text.trim().length() >= MIN_OCR_CHARS) recognized = text.trim();
+                    } catch (Throwable failed) { System.out.println("OCR_FALLBACK " + request + " " + failed); }
+                }
+                String mimeType = null, base64 = null;
+                if (recognized == null) {
+                    ScreenshotEncoder.Encoded encoded = ScreenshotEncoder.encode(bitmap, image);
+                    mimeType = encoded.mimeType(); base64 = encoded.base64();
+                }
                 String diagnostic = nextTriggerDump.getAndSet(null);
                 if (diagnostic != null) {
                     java.io.File file = new java.io.File("/data/local/tmp/ansit-trigger-"+diagnostic+".png");
@@ -476,13 +511,17 @@ public final class RootMain {
                 synchronized (RootMain.class) {
                     if (!active || generation.get() != request) return;
                     show("正在解答…", bitmap.getWidth(), bitmap.getHeight());
-                    history = keepContext ? conversation.snapshot() : Collections.emptyList();
+                    history = keepContext ? (recognized != null ? conversation.snapshotTextOnly() : conversation.snapshot())
+                        : Collections.emptyList();
                     System.out.println("REQUEST " + request + (keepContext ? " context" : " fresh"));
                 }
-                String result = api.answer(config, search, base64, history, prompt);
+                String result = recognized != null
+                    ? api.answerText(config, search, recognized, history, prompt)
+                    : api.answerImage(config, search, mimeType, base64, history, prompt);
                 synchronized (RootMain.class) {
                     if (active && generation.get() == request) {
-                        conversation.append(base64, result);
+                        if (recognized != null) conversation.appendText(recognized, result);
+                        else conversation.appendImage(mimeType, base64, result);
                         show(result, bitmap.getWidth(), bitmap.getHeight());
                         System.out.println("SHOWN " + request);
                     }
