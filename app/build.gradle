@@ -44,6 +44,9 @@ def generateLicenseAssets = tasks.register('generateLicenseAssets', Copy) {
 }
 tasks.named('preBuild').configure { dependsOn(generateLicenseAssets) }
 apply from: rootProject.file('gradle/release-signing.gradle')
+// Use the configured signing keystore when available (CI/local secrets), otherwise debug signing.
+def personalSigning = android.signingConfigs.findByName('sharedRelease')
+android.buildTypes.getByName('personal').signingConfig = personalSigning != null ? personalSigning : android.signingConfigs.debug
 dependencies {
     implementation platform('androidx.compose:compose-bom:2025.05.01')
     implementation 'androidx.activity:activity-compose:1.10.1'

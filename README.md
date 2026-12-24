@@ -149,9 +149,10 @@ AnsIt 把反检测放在设计的中心：从触发、识屏到答案显示，�
 
 个人版分支保留截图压缩与本地 OCR，并针对自用体积优化：
 
-- `personal` 构建类型开启 R8 代码压缩、资源压缩，仅保留 `arm64-v8a` 原生库，并使用 debug 签名，可直接覆盖安装现有 debug 版本。
+- `personal` 构建类型开启 R8 代码压缩、资源压缩，仅保留 `arm64-v8a` 原生库；默认使用 debug 签名，可直接覆盖安装现有版本，配置外部签名库时优先使用外部签名。
 - `debug` 构建也仅保留 `arm64-v8a`，但默认不开启 R8，便于排查问题。
-- 构建命令：`gradle :app:assemblePersonal`，产物位于 `app/build/outputs/apk/personal/app-personal.apk`。
+- 本地构建命令：`gradle :app:assemblePersonal`，产物位于 `app/build/outputs/apk/personal/app-personal.apk`。
+- 推送到 `main` 后，GitHub Actions 工作流 `.github/workflows/personal-release.yml` 会自动构建并发布 Release（签名凭据来自 Actions Secrets：`ANSIT_PERSONAL_KEYSTORE_BASE64`、`ANSIT_PERSONAL_STORE_PASSWORD`、`ANSIT_PERSONAL_KEY_ALIAS`、`ANSIT_PERSONAL_KEY_PASSWORD`）。
 
 ## 作者与反馈
 
